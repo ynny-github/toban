@@ -35,6 +35,18 @@ const itemsQuery = `query($login: String!, $number: Int!, $field: String!, $curs
   }
 }`
 
+// fieldQuery は Project の State のフィールドだけを取る（Validate 用）。%s は itemsQuery と同じ。
+const fieldQuery = `query($login: String!, $number: Int!, $field: String!) {
+  owner: %s(login: $login) {
+    projectV2(number: $number) {
+      id
+      field(name: $field) {
+        ... on ProjectV2SingleSelectField { id options { id name } }
+      }
+    }
+  }
+}`
+
 const setStateMutation = `mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) {
   updateProjectV2ItemFieldValue(input: {projectId: $project, itemId: $item, fieldId: $field, value: {singleSelectOptionId: $option}}) {
     projectV2Item { id }

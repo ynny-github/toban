@@ -179,15 +179,31 @@ func target(w *workflow.Workflow) (tick.Target, error) {
 	return t, nil
 }
 
-// validate は config.yaml が読めることを確かめる（run を始める前に、誤りをその場で知らせるため）。
-func validate(configDir string) (workflow.Settings, error) {
+// validate は config.yaml が読めることと、設定した State 名が Tracker に実在することを確かめる
+// （run を始める前に、誤りをその場で知らせるため。ADR 0010）。
+func validate(ctx context.Context, configDir string) (workflow.Settings, error) {
 	path := filepath.Join(configDir, "config.yaml")
 	s, err := workflow.LoadSettings(path)
 	if err != nil {
 		return s, err
 	}
-	_, err = workflow.LoadWorkflows(path)
-	return s, err
+	workflows, err := workflow.LoadWorkflows(path)
+	if err != nil {
+		return s, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	var errs []error
+	for _, w := range workflows {
+		t, err := target(w)
+		if err == nil {
+			err = t.Tracker.Validate(ctx)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", w.Name, err))
+		}
+	}
+	return s, errors.Join(errs...)
 }
 
 func runDaemonCommand(log *slog.Logger, command, configDir, stateDir string) error {
@@ -199,7 +215,7 @@ func runDaemonCommand(log *slog.Logger, command, configDir, stateDir string) err
 	case "run":
 		return runLoop(log, configDir, stateDir, p)
 	case "start":
-		if _, err := validate(configDir); err != nil {
+		if _, err := validate(context.Background(), configDir); err != nil {
 			return err
 		}
 		self, err := os.Executable()
@@ -244,7 +260,7 @@ func runDaemonCommand(log *slog.Logger, command, configDir, stateDir string) err
 // runLoop は tick を config.yaml の間隔で繰り返す。設定は周ごとに読み直すので、間隔を変えても再起動は要らない。
 // 始める前の設定の誤りは終了にするが、始めたあとの tick の失敗はログに出して次の周に進む。
 func runLoop(log *slog.Logger, configDir, stateDir string, p daemon.Paths) error {
-	settings, err := validate(configDir)
+	settings, err := validate(context.Background(), configDir)
 	if err != nil {
 		return err
 	}
