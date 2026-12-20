@@ -144,8 +144,16 @@ func build(raw trackerEntry, exec ExecutorConfig) (*Workflow, error) {
 			}
 		}
 		setDefault(&g.StateField, "Status")
-		setDefault(&g.Ready, "Todo")
-		setDefault(&g.Working, "In Progress")
+		// 省略したときだけ既定を入れる。空の配列（`ready: []`）は Check で誤りにする
+		if g.Ready == nil {
+			g.Ready = github.Names{"Todo"}
+		}
+		if g.Working == nil {
+			g.Working = github.Names{"In Progress"}
+		}
+		if err := g.Check(); err != nil {
+			return nil, fmt.Errorf("tracker.github.%w", err)
+		}
 	default:
 		return nil, fmt.Errorf("tracker.kind: unknown kind %q (known: github)", w.Tracker.Kind)
 	}

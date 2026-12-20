@@ -29,7 +29,7 @@ Project 上で Issue が今いる段階（`Todo`、`In Progress`、`Review`、`D
 _Avoid_: ステータス、ラベル
 
 **Phase**:
-toban が動きを決めるために State を読み替えた内部状態。`Ready` / `Working` / `Done` / `Other` の 4 つで、Tracker が Poll のたびに対応づけ、どこにも保存しない。Review と人の返事待ちは区別しない。Ready State は `Ready`、Working State は `Working`、Terminal State は `Done` に当たり、どれでもない State は `Other`。
+toban が動きを決めるために State を読み替えた内部状態。`Ready` / `Working` / `Done` / `Other` の 4 つで、Tracker が Poll のたびに対応づけ、どこにも保存しない。Review と人の返事待ちは区別しない。どの State をどの Phase に当てるかは Workflow の設定（`ready` / `working` / `done`）に書き、1 つの Phase に複数の State を当てられる。Ready State は `Ready`、Working State は `Working`、Terminal State は `Done` に当たり、どれでもない State は `Other`。
 _Avoid_: 内部ステータス、Stage、toban の State
 
 **Ready State**:
@@ -37,11 +37,11 @@ Phase が `Ready` になる State。Dispatch を待っていて、Candidate は�
 _Avoid_: Active State、着手可能、Todo
 
 **Working State**:
-Phase が `Working` になる State。Dispatch されて作業中で、この State にある Issue の数を同時実行数として数える。
+Phase が `Working` になる State。Dispatch されて作業中で、この State にある Issue の数を同時実行数として数える。複数あるときは、設定の先頭が Dispatch のときに移す先。
 _Avoid_: 実行中、In Progress
 
 **Terminal State**:
-Issue の作業が終わったことを表す State。Phase は `Done`。closed の Issue は State の値によらずここに入る。
+Issue の作業が終わったことを表す State。Phase は `Done`。closed の Issue は State の値によらずここに入り、設定の `done` に書いた State も open のままここに入る。
 _Avoid_: 完了、クローズ
 
 **Other**:

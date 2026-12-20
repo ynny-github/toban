@@ -12,17 +12,79 @@ import (
 	"strings"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/ynny-github/toban/internal/tracker"
 )
 
 type Config struct {
-	Project    string   `yaml:"project"`     // Project の URL
-	StateField string   `yaml:"state_field"` // State を表す single select のフィールド名
-	Ready      string   `yaml:"ready"`       // 内部状態 Ready に読み替える State 名
-	Working    string   `yaml:"working"`     // 内部状態 Working に読み替える State 名。Dispatch のときに移す先
-	Label      string   `yaml:"label"`
-	Assignee   string   `yaml:"assignee"`
-	Repos      []string `yaml:"repos"` // 空ならすべてのリポジトリ
+	Project    string `yaml:"project"`     // Project の URL
+	StateField string `yaml:"state_field"` // State を表す single select のフィールド名
+	// Ready、Working、Done は、それぞれの Phase に読み替える State 名（ADR 0010）。1 つの Phase に複数書ける。
+	// Working の先頭は Dispatch のときに移す先。Done は書かなくても closed の Issue は Done
+	Ready    Names    `yaml:"ready"`
+	Working  Names    `yaml:"working"`
+	Done     Names    `yaml:"done"`
+	Label    string   `yaml:"label"`
+	Assignee string   `yaml:"assignee"`
+	Repos    []string `yaml:"repos"` // 空ならすべてのリポジトリ
+}
+
+// Names は State 名の並び。YAML では文字列 1 つ（`ready: Todo`）でも配列（`ready: [Todo, Backlog]`）でも書ける。
+type Names []string
+
+func (n *Names) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.ScalarNode {
+		var s string
+		if err := node.Decode(&s); err != nil {
+			return err
+		}
+		*n = Names{s}
+		return nil
+	}
+	var ss []string
+	if err := node.Decode(&ss); err != nil {
+		return err
+	}
+	*n = ss
+	return nil
+}
+
+// phases は Phase ごとの設定キーと State 名を、設定ファイルの順に返す。
+func (c Config) phases() []struct {
+	key   string
+	phase tracker.Phase
+	names Names
+} {
+	return []struct {
+		key   string
+		phase tracker.Phase
+		names Names
+	}{
+		{"ready", tracker.Ready, c.Ready},
+		{"working", tracker.Working, c.Working},
+		{"done", tracker.Done, c.Done},
+	}
+}
+
+// Check は State 名の設定を確かめる。ready と working は 1 つ以上要り、空の名前と、2 つの Phase に同じ名前を書くことは誤り。
+func (c Config) Check() error {
+	if len(c.Ready) == 0 || len(c.Working) == 0 {
+		return fmt.Errorf("ready and working: at least one State name each")
+	}
+	seen := map[string]string{}
+	for _, p := range c.phases() {
+		for _, name := range p.names {
+			if name == "" {
+				return fmt.Errorf("%s: a State name is empty", p.key)
+			}
+			if prev, ok := seen[name]; ok && prev != p.key {
+				return fmt.Errorf("%s: State %q is also in %s; a State maps to one Phase", p.key, name, prev)
+			}
+			seen[name] = p.key
+		}
+	}
+	return nil
 }
 
 // Runner は gh コマンドを引数つきで実行し、標準出力を返す。
@@ -104,7 +166,7 @@ type item struct {
 	} `json:"content"`
 }
 
-// Validate は、ready と working に書いた State 名が Project のフィールドの選択肢にあるかを確かめる（ADR 0010）。
+// Validate は、ready・working・done に書いた State 名が Project のフィールドの選択肢にあるかを確かめる（ADR 0010）。
 // item は取らず、フィールドだけを問い合わせる。
 func (t *Tracker) Validate(ctx context.Context) error {
 	var data struct {
@@ -158,17 +220,18 @@ func (t *Tracker) Poll(ctx context.Context) (tracker.Poll, error) {
 }
 
 // phase は Project の State を内部状態に読み替える（ADR 0010）。closed は State の値によらず Done。
-// open で State が ready にも working にも当たらないもの（State が空のものを含む）は Other。
+// open なら ready・working・done に書いた State 名で決め、どれにも当たらないもの（State が空のものを含む）は Other。
 func (t *Tracker) phase(it item) tracker.Phase {
-	switch {
-	case it.Content.State == "CLOSED":
+	if it.Content.State == "CLOSED" {
 		return tracker.Done
-	case it.Content.State != "OPEN" || it.State == nil:
+	}
+	if it.Content.State != "OPEN" || it.State == nil {
 		return tracker.Other
-	case it.State.Name == t.cfg.Working:
-		return tracker.Working
-	case it.State.Name == t.cfg.Ready:
-		return tracker.Ready
+	}
+	for _, p := range t.cfg.phases() {
+		if slices.Contains(p.names, it.State.Name) {
+			return p.phase
+		}
 	}
 	return tracker.Other
 }
@@ -197,7 +260,7 @@ type field struct {
 	} `json:"options"`
 }
 
-// setField は Project とフィールドの ID と選択肢を覚え、ready と working の State 名が選択肢にあるかを確かめる。
+// setField は Project とフィールドの ID と選択肢を覚え、ready・working・done に書いた State 名が選択肢にあるかを確かめる。
 // なければ、打ち間違いで Issue が黙って Other に落ちないよう、エラーにする（ADR 0010）。
 func (t *Tracker) setField(projectID string, f *field) error {
 	if f == nil || f.ID == "" {
@@ -208,10 +271,12 @@ func (t *Tracker) setField(projectID string, f *field) error {
 		t.options[o.Name] = o.ID
 		t.states = append(t.states, o.Name)
 	}
-	for key, name := range map[string]string{"ready": t.cfg.Ready, "working": t.cfg.Working} {
-		if _, ok := t.options[name]; !ok {
-			return fmt.Errorf("github tracker: %s has no State %q in field %q (check %s in config.yaml; the field has: %s)",
-				t.cfg.Project, name, t.cfg.StateField, key, strings.Join(t.states, ", "))
+	for _, p := range t.cfg.phases() {
+		for _, name := range p.names {
+			if _, ok := t.options[name]; !ok {
+				return fmt.Errorf("github tracker: %s has no State %q in field %q (check %s in config.yaml; the field has: %s)",
+					t.cfg.Project, name, t.cfg.StateField, p.key, strings.Join(t.states, ", "))
+			}
 		}
 	}
 	return nil
@@ -302,7 +367,7 @@ func (t *Tracker) graphql(ctx context.Context, out any, args ...string) error {
 }
 
 func (t *Tracker) MoveToWorking(ctx context.Context, issue tracker.Issue) error {
-	return t.setState(ctx, issue, t.cfg.Working)
+	return t.setState(ctx, issue, t.cfg.Working[0])
 }
 
 func (t *Tracker) Restore(ctx context.Context, issue tracker.Issue) error {
@@ -356,7 +421,7 @@ func (t *Tracker) CheckFile(ctx context.Context, issue tracker.Issue, path strin
 func (t *Tracker) Preamble(issue tracker.Issue) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "この Issue（%s）の状態は、GitHub Project（%s）のフィールド「%s」で管理されている。", issue.URL, t.cfg.Project, t.cfg.StateField)
-	fmt.Fprintf(&b, "toban がこの Issue を「%s」に移してから、あなたを起動した。\n\n", t.cfg.Working)
+	fmt.Fprintf(&b, "toban がこの Issue を「%s」に移してから、あなたを起動した。\n\n", t.cfg.Working[0])
 	b.WriteString("状態を移すときは、次のコマンドの <option-id> を下の一覧の ID に置き換えて実行する。\n\n")
 	fmt.Fprintf(&b, "gh project item-edit --project-id %s --id %s --field-id %s --single-select-option-id <option-id>\n\n", t.projectID, issue.ID, t.fieldID)
 	for _, s := range t.states {

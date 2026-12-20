@@ -25,8 +25,8 @@ func TestLoadWorkflowsFillsDefaultsAndRendersPrompts(t *testing.T) {
 	wantGitHub := github.Config{
 		Project:    "https://github.com/users/ynny-github/projects/3",
 		StateField: "Status",
-		Ready:      "Todo",
-		Working:    "In Progress",
+		Ready:      github.Names{"Todo"},
+		Working:    github.Names{"In Progress"},
 		Label:      "ready-for-agent",
 		Assignee:   "ynny-github",
 	}
@@ -93,6 +93,8 @@ func TestLoadWorkflowsRejectsBadWorkflows(t *testing.T) {
 		{"bad close_after", strings.Replace(validWorkflow, "  kind: orca\n", "  kind: orca\n  close_after: soon\n", 1), "executor.close_after"},
 		{"negative close_after", strings.Replace(validWorkflow, "  kind: orca\n", "  kind: orca\n  close_after: -1m\n", 1), "executor.close_after"},
 		{"duplicate name", validWorkflow + strings.SplitAfter(validWorkflow, "trackers:\n")[1], "used twice"},
+		{"State in two phases", strings.Replace(validWorkflow, "      label:", "      ready: [Todo, Doing]\n      working: Doing\n      label:", 1), "tracker.github.working"},
+		{"empty State list", strings.Replace(validWorkflow, "      label:", "      ready: []\n      label:", 1), "tracker.github.ready"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := writeConfig(t, tc.src)
@@ -101,6 +103,19 @@ func TestLoadWorkflowsRejectsBadWorkflows(t *testing.T) {
 				t.Errorf("got error %v, want one naming %q and the file", err, tc.want)
 			}
 		})
+	}
+}
+
+// ready・working・done は文字列 1 つでも配列でも書ける（ADR 0010）。
+func TestLoadWorkflowsReadsSeveralStateNamesPerPhase(t *testing.T) {
+	path := writeConfig(t, strings.Replace(validWorkflow, "      label:", "      ready: [Todo, Backlog]\n      working: In Progress\n      done: Done\n      label:", 1))
+	ws, err := LoadWorkflows(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := ws[0].Tracker.GitHub
+	if !reflect.DeepEqual(g.Ready, github.Names{"Todo", "Backlog"}) || !reflect.DeepEqual(g.Working, github.Names{"In Progress"}) || !reflect.DeepEqual(g.Done, github.Names{"Done"}) {
+		t.Errorf("ready = %v, working = %v, done = %v", g.Ready, g.Working, g.Done)
 	}
 }
 

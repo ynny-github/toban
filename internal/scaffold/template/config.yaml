@@ -33,10 +33,11 @@
 #       label: ready-for-agent   # この Label を持つ Issue だけを Candidate にする
 #       assignee: OWNER          # この assignee を持つ Issue だけを Candidate にする
 #       # state_field: Status    # State を表す single select のフィールド名
-#       # ready: Todo            # Dispatch を待つ State（内部状態 Ready に読み替える）
-#       # working: In Progress   # Dispatch したときに移す State（内部状態 Working に読み替える）
-#       #                        # ready と working はフィールドの選択肢に実在する名前にする。toban start と tick のたびに確かめ、なければ失敗する
-#       #                        # これ以外の State（Review など）の Issue には、toban は触らない。closed の Issue は State によらず Done
+#       # ready: Todo            # Dispatch を待つ State（内部状態 Ready に読み替える）。配列で複数書ける: [Todo, Backlog]
+#       # working: In Progress   # 作業中の State（内部状態 Working に読み替える）。複数書いたら先頭が Dispatch のときに移す先
+#       # done: Done             # 終わった State（内部状態 Done に読み替える）。省略可。closed の Issue は書かなくても Done
+#       #                        # ここに書く名前はフィールドの選択肢に実在するものにする。toban start と tick のたびに確かめ、なければ失敗する
+#       #                        # どれにも書かなかった State（Review など）の Issue には、toban は触らない
 #       # repos: [OWNER/repo]    # 空ならすべてのリポジトリ
 #     max_concurrent: 1          # Working State の Issue がこの数に達するまで Dispatch する
 #     prompt: |                  # 最初に worker へ渡す。使える値は .Issue（URL, Repo, Number, Title, Body）
