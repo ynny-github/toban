@@ -18,8 +18,8 @@ import (
 type Config struct {
 	Project    string   `yaml:"project"`     // Project の URL
 	StateField string   `yaml:"state_field"` // State を表す single select のフィールド名
-	Ready      string   `yaml:"ready"`
-	Working    string   `yaml:"working"`
+	Ready      string   `yaml:"ready"`       // 内部状態 Ready に読み替える State 名
+	Working    string   `yaml:"working"`     // 内部状態 Working に読み替える State 名。Dispatch のときに移す先
 	Label      string   `yaml:"label"`
 	Assignee   string   `yaml:"assignee"`
 	Repos      []string `yaml:"repos"` // 空ならすべてのリポジトリ
@@ -43,7 +43,7 @@ type Tracker struct {
 	login     string
 	number    int
 
-	// Poll で分かった、State を書き換えるのに要る ID
+	// Validate か Poll で分かった、State を書き換えるのに要る ID
 	projectID string
 	fieldID   string
 	options   map[string]string // State の名前 → option の ID
@@ -104,6 +104,27 @@ type item struct {
 	} `json:"content"`
 }
 
+// Validate は、ready と working に書いた State 名が Project のフィールドの選択肢にあるかを確かめる（ADR 0010）。
+// item は取らず、フィールドだけを問い合わせる。
+func (t *Tracker) Validate(ctx context.Context) error {
+	var data struct {
+		Owner struct {
+			ProjectV2 struct {
+				ID    string `json:"id"`
+				Field *field `json:"field"`
+			} `json:"projectV2"`
+		} `json:"owner"`
+	}
+	if err := t.graphql(ctx, &data,
+		"-f", "query="+fmt.Sprintf(fieldQuery, t.ownerType),
+		"-f", "login="+t.login,
+		"-F", "number="+strconv.Itoa(t.number),
+		"-f", "field="+t.cfg.StateField); err != nil {
+		return err
+	}
+	return t.setField(data.Owner.ProjectV2.ID, data.Owner.ProjectV2.Field)
+}
+
 func (t *Tracker) Poll(ctx context.Context) (tracker.Poll, error) {
 	items, err := t.fetchItems(ctx)
 	if err != nil {
@@ -111,27 +132,45 @@ func (t *Tracker) Poll(ctx context.Context) (tracker.Poll, error) {
 	}
 	var poll tracker.Poll
 	for _, it := range items {
-		c := it.Content
-		if c.State == "CLOSED" && t.inRepos(it) { // closed は State の値によらず Terminal State
-			poll.Closed = append(poll.Closed, toIssue(it))
-		}
-		if c.State != "OPEN" || it.State == nil { // Issue 以外の item は content が空
+		if it.Content.Number == 0 { // Issue 以外の item は content が空
 			continue
 		}
-		if it.State.Name == t.cfg.Working {
+		issue := toIssue(it)
+		issue.Phase = t.phase(it)
+		switch issue.Phase {
+		case tracker.Done: // ラベルや assignee によらず、対象リポジトリのものをすべて
+			if t.inRepos(it) {
+				poll.Closed = append(poll.Closed, issue)
+			}
+		case tracker.Working:
 			poll.Working++
-		}
-		if !t.isCandidate(it) {
-			continue
-		}
-		switch it.State.Name {
-		case t.cfg.Working:
-			poll.WorkingIssues = append(poll.WorkingIssues, toIssue(it))
-		case t.cfg.Ready:
-			poll.Candidates = append(poll.Candidates, toIssue(it))
+			if t.isCandidate(it) {
+				poll.WorkingIssues = append(poll.WorkingIssues, issue)
+			}
+		case tracker.Ready:
+			if t.isCandidate(it) {
+				poll.Candidates = append(poll.Candidates, issue)
+			}
+		case tracker.Other: // 触らない
 		}
 	}
 	return poll, nil
+}
+
+// phase は Project の State を内部状態に読み替える（ADR 0010）。closed は State の値によらず Done。
+// open で State が ready にも working にも当たらないもの（State が空のものを含む）は Other。
+func (t *Tracker) phase(it item) tracker.Phase {
+	switch {
+	case it.Content.State == "CLOSED":
+		return tracker.Done
+	case it.Content.State != "OPEN" || it.State == nil:
+		return tracker.Other
+	case it.State.Name == t.cfg.Working:
+		return tracker.Working
+	case it.State.Name == t.cfg.Ready:
+		return tracker.Ready
+	}
+	return tracker.Other
 }
 
 func toIssue(it item) tracker.Issue {
@@ -149,6 +188,35 @@ func toIssue(it item) tracker.Issue {
 	return issue
 }
 
+// field は State を表す single select のフィールド。
+type field struct {
+	ID      string `json:"id"`
+	Options []struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"options"`
+}
+
+// setField は Project とフィールドの ID と選択肢を覚え、ready と working の State 名が選択肢にあるかを確かめる。
+// なければ、打ち間違いで Issue が黙って Other に落ちないよう、エラーにする（ADR 0010）。
+func (t *Tracker) setField(projectID string, f *field) error {
+	if f == nil || f.ID == "" {
+		return fmt.Errorf("github tracker: %s has no single select field %q", t.cfg.Project, t.cfg.StateField)
+	}
+	t.projectID, t.fieldID, t.options, t.states = projectID, f.ID, map[string]string{}, nil
+	for _, o := range f.Options {
+		t.options[o.Name] = o.ID
+		t.states = append(t.states, o.Name)
+	}
+	for key, name := range map[string]string{"ready": t.cfg.Ready, "working": t.cfg.Working} {
+		if _, ok := t.options[name]; !ok {
+			return fmt.Errorf("github tracker: %s has no State %q in field %q (check %s in config.yaml; the field has: %s)",
+				t.cfg.Project, name, t.cfg.StateField, key, strings.Join(t.states, ", "))
+		}
+	}
+	return nil
+}
+
 // fetchItems は Project の item をすべてのページから集め、State の書き換えに要る ID も覚える。
 func (t *Tracker) fetchItems(ctx context.Context) ([]item, error) {
 	var items []item
@@ -158,13 +226,7 @@ func (t *Tracker) fetchItems(ctx context.Context) ([]item, error) {
 			Owner struct {
 				ProjectV2 struct {
 					ID    string `json:"id"`
-					Field *struct {
-						ID      string `json:"id"`
-						Options []struct {
-							ID   string `json:"id"`
-							Name string `json:"name"`
-						} `json:"options"`
-					} `json:"field"`
+					Field *field `json:"field"`
 					Items struct {
 						PageInfo struct {
 							HasNextPage bool   `json:"hasNextPage"`
@@ -188,13 +250,8 @@ func (t *Tracker) fetchItems(ctx context.Context) ([]item, error) {
 			return nil, err
 		}
 		p := data.Owner.ProjectV2
-		if p.Field == nil || p.Field.ID == "" {
-			return nil, fmt.Errorf("github tracker: %s has no single select field %q", t.cfg.Project, t.cfg.StateField)
-		}
-		t.projectID, t.fieldID, t.options, t.states = p.ID, p.Field.ID, map[string]string{}, nil
-		for _, o := range p.Field.Options {
-			t.options[o.Name] = o.ID
-			t.states = append(t.states, o.Name)
+		if err := t.setField(p.ID, p.Field); err != nil {
+			return nil, err
 		}
 		items = append(items, p.Items.Nodes...)
 		if !p.Items.PageInfo.HasNextPage {

@@ -25,6 +25,7 @@ type fakeTracker struct {
 	restored []int
 }
 
+func (f *fakeTracker) Validate(context.Context) error             { return nil }
 func (f *fakeTracker) Poll(context.Context) (tracker.Poll, error) { return f.poll, f.pollErr }
 func (f *fakeTracker) MoveToWorking(_ context.Context, i tracker.Issue) error {
 	if f.moveErr != nil {
