@@ -19,3 +19,4 @@ Project 単位の設定（Candidate の条件、`max_concurrent`、Executor の�
 - State を移したあとの失敗（Tracker や Executor の不調）は、その周の残りの Candidate を試さずに止める。
 - `WORKFLOW.md` の中身が空や不正でも、toban は検知しない。
 - `WORKFLOW.md` はリポジトリの worker 向けの手順書で、Workflow（Project 単位の定義）とは別物である。
+- リポジトリに `WORKFLOW.md` を置けないときの代わりの置き場（設定のディレクトリの `repos/<owner>/<repo>/WORKFLOW.md`）は ADR 0011 で足した。探す順番はこの ADR の確認が先で、代わりを使うときだけ toban が中身を読む。
