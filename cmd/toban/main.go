@@ -37,6 +37,7 @@ func versionString() string {
 const usage = `usage: toban [-config <dir>] [-state <dir>] <command>
 
 設定のディレクトリ（config.yaml を置く。Tracker ごとの Workflow も config.yaml の trackers に書く）は必須。-config か環境変数 TOBAN_CONFIG で指定する。
+対象リポジトリに WORKFLOW.md を置けないときは、このディレクトリの repos/<owner>/<repo>/WORKFLOW.md に書く（toban が読んで worker へのプロンプトに添える）。
 
 state ディレクトリ（ロック、PID、ログ、継続の回数を覚える state.json を置く）の既定は $XDG_STATE_HOME/toban（なければ ~/.local/state/toban）。-state か環境変数 TOBAN_STATE で変える。
 
@@ -130,7 +131,7 @@ func runTick(ctx context.Context, log *slog.Logger, configDir, stateDir string) 
 	var targets []tick.Target
 	var errs []error
 	for _, w := range workflows {
-		t, err := target(w)
+		t, err := target(w, configDir)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -162,8 +163,10 @@ func runTick(ctx context.Context, log *slog.Logger, configDir, stateDir string) 
 }
 
 // target は Workflow の kind に応じて、組み込みの Tracker と Executor を組み立てる。
-func target(w *workflow.Workflow) (tick.Target, error) {
-	t := tick.Target{Name: w.Name, MaxConcurrent: w.MaxConcurrent, Render: w.Render, CloseAfter: w.CloseAfter}
+// 対象リポジトリに WORKFLOW.md がないときの代わりは、設定のディレクトリ configDir の repos/ から読む（ADR 0011）。
+func target(w *workflow.Workflow, configDir string) (tick.Target, error) {
+	t := tick.Target{Name: w.Name, MaxConcurrent: w.MaxConcurrent, Render: w.Render, CloseAfter: w.CloseAfter,
+		RepoWorkflow: func(repo string) (string, error) { return workflow.ReadRepoWorkflow(configDir, repo) }}
 	switch w.Tracker.Kind {
 	case "github":
 		tr, err := github.New(*w.Tracker.GitHub, github.Command("gh"))
@@ -195,7 +198,7 @@ func validate(ctx context.Context, configDir string) (workflow.Settings, error) 
 	defer cancel()
 	var errs []error
 	for _, w := range workflows {
-		t, err := target(w)
+		t, err := target(w, configDir)
 		if err == nil {
 			err = t.Tracker.Validate(ctx)
 		}

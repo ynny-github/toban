@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"slices"
 	"strings"
@@ -21,6 +22,7 @@ type fakeTracker struct {
 	pollErr  error
 	moveErr  error
 	missing  map[int]bool // WORKFLOW.md がない Issue
+	checkErr error        // 空でなければ、CheckFile が確かめられずに返すエラー
 	moved    []int
 	restored []int
 }
@@ -39,10 +41,24 @@ func (f *fakeTracker) Restore(_ context.Context, i tracker.Issue) error {
 	return nil
 }
 func (f *fakeTracker) CheckFile(_ context.Context, i tracker.Issue, path string) error {
+	if f.checkErr != nil {
+		return f.checkErr
+	}
 	if f.missing[i.Number] {
-		return fmt.Errorf("%s has no %s", i.Repo, path)
+		return fmt.Errorf("%s has no %s: %w", i.Repo, path, tracker.ErrNotFound)
 	}
 	return nil
+}
+
+// repoWorkflow は、設定のディレクトリの repos/<owner>/<repo>/WORKFLOW.md の代わり。files にないリポジトリは fs.ErrNotExist。
+func repoWorkflow(files map[string]string) func(repo string) (string, error) {
+	return func(repo string) (string, error) {
+		text, ok := files[repo]
+		if !ok {
+			return "", fmt.Errorf("open repos/%s/WORKFLOW.md: %w", repo, fs.ErrNotExist)
+		}
+		return text, nil
+	}
 }
 func (f *fakeTracker) Preamble(i tracker.Issue) string { return "PREAMBLE " + i.URL }
 
@@ -180,6 +196,80 @@ func TestRunSkipsIssuesWithoutWorkflowFileAndTakesTheNext(t *testing.T) {
 	}
 	if !slices.Equal(tr.moved, []int{2}) || len(tr.restored) != 0 || len(ex.reqs) != 1 {
 		t.Errorf("moved = %v, restored = %v, requests = %d, want only #2 dispatched", tr.moved, tr.restored, len(ex.reqs))
+	}
+}
+
+// リポジトリに WORKFLOW.md がなく、設定のディレクトリにあれば、その中身を最初のプロンプトの末尾に添えて Dispatch する（ADR 0011）。
+// 続きのプロンプトには添えない。
+func TestRunAttachesTheConfigDirectoryWorkflowWhenTheRepositoryHasNone(t *testing.T) {
+	tr := &fakeTracker{poll: tracker.Poll{Candidates: []tracker.Issue{issue(1), issue(2)}}, missing: map[int]bool{1: true}}
+	ex := &fakeExecutor{}
+	tg := Target{Name: "w", Tracker: tr, Executor: ex, MaxConcurrent: 2, Render: render, RepoWorkflow: repoWorkflow(map[string]string{"o/r": "# 手順\n\n1. やる\n"})}
+
+	if err := Run(context.Background(), quiet, []Target{tg}, settings(nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Equal(tr.moved, []int{1, 2}) || len(ex.reqs) != 2 {
+		t.Fatalf("moved = %v, requests = %d, want both dispatched", tr.moved, len(ex.reqs))
+	}
+	want := "PREAMBLE https://example.com/1\n\nBODY\n\nこのリポジトリのルートには WORKFLOW.md がない。代わりに toban が設定のディレクトリから添えた次の内容を WORKFLOW.md として、これに沿って進める。\n\n" +
+		"---- WORKFLOW.md ここから ----\n# 手順\n\n1. やる\n---- WORKFLOW.md ここまで ----\n"
+	if ex.reqs[0].Prompt != want {
+		t.Errorf("prompt with the attached WORKFLOW.md = %q, want %q", ex.reqs[0].Prompt, want)
+	}
+	if ex.reqs[0].ContinuationPrompt != "CONTINUE" {
+		t.Errorf("continuation prompt = %q, want it without the attached WORKFLOW.md", ex.reqs[0].ContinuationPrompt)
+	}
+	// リポジトリにあるときは、これまでどおり添えない
+	if ex.reqs[1].Prompt != "PREAMBLE https://example.com/2\n\nBODY" {
+		t.Errorf("prompt for the Issue whose repository has WORKFLOW.md = %q", ex.reqs[1].Prompt)
+	}
+}
+
+// どちらにもなければ Dispatch しない。エラーには両方の置き場所が出る。
+func TestRunSkipsIssuesWithoutWorkflowFileInEitherPlace(t *testing.T) {
+	tr := &fakeTracker{poll: tracker.Poll{Candidates: []tracker.Issue{issue(1)}}, missing: map[int]bool{1: true}}
+	ex := &fakeExecutor{}
+	tg := Target{Name: "w", Tracker: tr, Executor: ex, MaxConcurrent: 1, Render: render, RepoWorkflow: repoWorkflow(nil)}
+
+	err := Run(context.Background(), quiet, []Target{tg}, settings(nil))
+
+	if err == nil || !strings.Contains(err.Error(), "o/r has no WORKFLOW.md") || !strings.Contains(err.Error(), "repos/o/r/WORKFLOW.md") {
+		t.Errorf("err = %v, want both places named", err)
+	}
+	if len(tr.moved) != 0 || len(ex.reqs) != 0 {
+		t.Errorf("moved = %v, requests = %d, want nothing dispatched", tr.moved, len(ex.reqs))
+	}
+}
+
+// API で確かめられなかったときは、設定のディレクトリにあっても使わない（リポジトリにあるかもしれないため）。
+func TestRunDoesNotFallBackWhenTheRepositoryCannotBeChecked(t *testing.T) {
+	tr := &fakeTracker{poll: tracker.Poll{Candidates: []tracker.Issue{issue(1)}}, checkErr: errors.New("HTTP 403")}
+	ex := &fakeExecutor{}
+	tg := Target{Name: "w", Tracker: tr, Executor: ex, MaxConcurrent: 1, Render: render, RepoWorkflow: repoWorkflow(map[string]string{"o/r": "手順"})}
+
+	err := Run(context.Background(), quiet, []Target{tg}, settings(nil))
+
+	if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Errorf("err = %v, want the API error", err)
+	}
+	if len(tr.moved) != 0 || len(ex.reqs) != 0 {
+		t.Errorf("moved = %v, requests = %d, want nothing dispatched", tr.moved, len(ex.reqs))
+	}
+}
+
+// 設定のディレクトリの WORKFLOW.md が読めない（空など）ときも Dispatch しない。
+func TestRunSkipsWhenTheConfigDirectoryWorkflowCannotBeRead(t *testing.T) {
+	tr := &fakeTracker{poll: tracker.Poll{Candidates: []tracker.Issue{issue(1)}}, missing: map[int]bool{1: true}}
+	ex := &fakeExecutor{}
+	tg := Target{Name: "w", Tracker: tr, Executor: ex, MaxConcurrent: 1, Render: render,
+		RepoWorkflow: func(string) (string, error) { return "", errors.New("repos/o/r/WORKFLOW.md is empty") }}
+
+	err := Run(context.Background(), quiet, []Target{tg}, settings(nil))
+
+	if err == nil || !strings.Contains(err.Error(), "is empty") || len(tr.moved) != 0 {
+		t.Errorf("err = %v, moved = %v, want the read error and nothing dispatched", err, tr.moved)
 	}
 }
 

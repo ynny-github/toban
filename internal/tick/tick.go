@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 )
 
 // workflowFile は worker が従う手順書で、Dispatch の前に対象リポジトリにあることを確かめる（ADR 0005）。
+// なければ設定のディレクトリの同名のファイルを読み、プロンプトに添える（ADR 0011）。
 const workflowFile = "WORKFLOW.md"
 
 // Target は 1 つの Workflow を処理するのに要るもの。
@@ -24,6 +26,9 @@ type Target struct {
 	Executor      executor.Executor
 	MaxConcurrent int
 	Render        func(issue tracker.Issue, continuation bool) (string, error)
+	// RepoWorkflow は、対象リポジトリに WORKFLOW.md がないときに代わりに使う、設定のディレクトリの
+	// repos/<owner>/<repo>/WORKFLOW.md を読む（ADR 0011）。ファイルがなければ fs.ErrNotExist を包んだエラーを返す。nil なら探さない
+	RepoWorkflow func(repo string) (string, error)
 	// CloseAfter は、Issue が closed になってから作業場所を消すまでの時間。0 なら消さない（ADR 0009）
 	CloseAfter time.Duration
 }
@@ -120,11 +125,12 @@ func runOne(ctx context.Context, log *slog.Logger, t Target, c Continuation, kee
 // dispatch は手順書の有無を確かめ、State を Working State に移してから worker を起動する。
 // 起動に失敗したら State を戻す（ADR 0001）。stop は State を移したあとの失敗かどうか。
 func dispatch(ctx context.Context, log *slog.Logger, t Target, issue tracker.Issue) (stop bool, err error) {
-	if err := t.Tracker.CheckFile(ctx, issue, workflowFile); err != nil {
+	attached, err := workflowText(ctx, log, t, issue)
+	if err != nil {
 		log.Warn("skipped; State not moved", "error", err)
 		return false, err
 	}
-	req, err := request(t, issue)
+	req, err := request(t, issue, attached)
 	if err != nil {
 		return false, err
 	}
@@ -150,8 +156,31 @@ func dispatch(ctx context.Context, log *slog.Logger, t Target, issue tracker.Iss
 	return false, nil
 }
 
-// request は、最初のプロンプト（Preamble と本文）と続きのプロンプトを展開する。
-func request(t Target, issue tracker.Issue) (executor.Request, error) {
+// workflowText は、worker が従う WORKFLOW.md がどこにあるかを確かめる（ADR 0005、ADR 0011）。
+// 対象リポジトリのデフォルトブランチにあれば、worker が worktree で読むので空を返す。ないと分かれば設定のディレクトリの
+// repos/<owner>/<repo>/WORKFLOW.md を読んで中身を返す（プロンプトに添える）。どちらにもないときと、API で確かめられなかったときはエラー。
+func workflowText(ctx context.Context, log *slog.Logger, t Target, issue tracker.Issue) (string, error) {
+	err := t.Tracker.CheckFile(ctx, issue, workflowFile)
+	if err == nil {
+		return "", nil
+	}
+	if !errors.Is(err, tracker.ErrNotFound) || t.RepoWorkflow == nil {
+		return "", err
+	}
+	text, rerr := t.RepoWorkflow(issue.Repo)
+	if errors.Is(rerr, fs.ErrNotExist) {
+		return "", fmt.Errorf("%w; %w", err, rerr)
+	}
+	if rerr != nil {
+		return "", rerr
+	}
+	log.Info("the repository has no WORKFLOW.md; attaching the one from the config directory to the prompt")
+	return text, nil
+}
+
+// request は、最初のプロンプト（Preamble と本文。attached が空でなければ、そのあとに設定のディレクトリの WORKFLOW.md）と
+// 続きのプロンプトを展開する。続きのプロンプトには添えない。生きているセッションは最初のプロンプトで受け取っている（ADR 0006）。
+func request(t Target, issue tracker.Issue, attached string) (executor.Request, error) {
 	body, err := t.Render(issue, false)
 	if err != nil {
 		return executor.Request{}, err
@@ -160,11 +189,22 @@ func request(t Target, issue tracker.Issue) (executor.Request, error) {
 	if err != nil {
 		return executor.Request{}, err
 	}
+	prompt := strings.TrimRight(t.Tracker.Preamble(issue), "\n") + "\n\n" + body
+	if attached != "" {
+		prompt = strings.TrimRight(prompt, "\n") + "\n\n" + attach(attached)
+	}
 	return executor.Request{
 		Issue:              executor.Issue{Repo: issue.Repo, Number: issue.Number},
-		Prompt:             strings.TrimRight(t.Tracker.Preamble(issue), "\n") + "\n\n" + body,
+		Prompt:             prompt,
 		ContinuationPrompt: continuation,
 	}, nil
+}
+
+// attach は、設定のディレクトリの WORKFLOW.md を worker 向けの前書きと区切りで包む。
+// プロンプトの本文は「WORKFLOW.md に沿って進める」と書かれている前提で、worktree にはないことを伝える。
+func attach(text string) string {
+	return "このリポジトリのルートには WORKFLOW.md がない。代わりに toban が設定のディレクトリから添えた次の内容を WORKFLOW.md として、これに沿って進める。\n\n" +
+		"---- WORKFLOW.md ここから ----\n" + strings.TrimRight(text, "\n") + "\n---- WORKFLOW.md ここまで ----\n"
 }
 
 // continueOne は、Issue のセッションが done のまま c.After たっているか、working のまま動きがなく c.StallAfter たっていて、
@@ -244,7 +284,12 @@ func relaunchOne(ctx context.Context, log *slog.Logger, t Target, c Continuation
 	if c.Now.Sub(since) < c.RelaunchAfter<<hint.Relaunches {
 		return
 	}
-	req, err := request(t, issue)
+	attached, err := workflowText(ctx, log, t, issue)
+	if err != nil {
+		log.Warn("not relaunching", "error", err)
+		return
+	}
+	req, err := request(t, issue, attached)
 	if err != nil {
 		log.Warn("not relaunching", "error", err)
 		return

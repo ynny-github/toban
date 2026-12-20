@@ -61,5 +61,5 @@ Tracker 上の 1 つの管理単位（GitHub なら Project）について、Can
 _Avoid_: 設定ファイル、プロンプト、リポジトリ設定
 
 **WORKFLOW.md**:
-対象リポジトリのルートにある、worker 向けの作業手順書。toban は読まず、Dispatch の前にデフォルトブランチにあることだけを確かめる。
-_Avoid_: Workflow（Project 単位の定義とは別物）、プロンプト
+worker 向けの作業手順書。本来の置き場所は対象リポジトリのルートで、toban は読まず、Dispatch の前にデフォルトブランチにあることだけを確かめる。リポジトリに置けないときは、設定のディレクトリの `repos/<owner>/<repo>/WORKFLOW.md` に置く。こちらは toban が読んで、worker へのプロンプトの末尾に添える。リポジトリにあればそちらを使い、どちらにもなければ Dispatch しない。
+_Avoid_: Workflow（Project 単位の定義とは別物）、プロンプト、手順書ファイル

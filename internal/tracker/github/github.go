@@ -407,7 +407,7 @@ func (t *Tracker) CheckFile(ctx context.Context, issue tracker.Issue, path strin
 	}
 	switch {
 	case resp.Status == "404":
-		return fmt.Errorf("github tracker: %s has no %s on its default branch", issue.Repo, path)
+		return fmt.Errorf("github tracker: %s has no %s on its default branch: %w", issue.Repo, path, tracker.ErrNotFound)
 	case resp.Status != "":
 		return fmt.Errorf("gh api %s: %s (HTTP %s)", endpoint, resp.Message, resp.Status)
 	case runErr != nil:

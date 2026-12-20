@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -408,6 +409,10 @@ func TestCheckFile(t *testing.T) {
 
 		if (c.want == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.want)) {
 			t.Errorf("%s: err = %v, want one containing %q", c.name, err, c.want)
+		}
+		// ないと分かったときだけ ErrNotFound（設定のディレクトリの WORKFLOW.md に代える合図。ADR 0011）
+		if got, want := errors.Is(err, tracker.ErrNotFound), c.name == "missing"; got != want {
+			t.Errorf("%s: errors.Is(err, ErrNotFound) = %v, want %v (err = %v)", c.name, got, want, err)
 		}
 		if args := strings.Join(f.calls[0], " "); args != "api repos/ynny-github/toban/contents/WORKFLOW.md" {
 			t.Errorf("%s: gh args = %q", c.name, args)

@@ -1,5 +1,10 @@
 # toban の設定。interval と max_* と executor は省略でき、省略すると下の既定値になる。
 # interval を変えても、toban run の再起動は要らない（次の周から効く）。
+#
+# worker が従う手順書は、対象リポジトリのルートの WORKFLOW.md に置く（worker が worktree で読む）。
+# リポジトリに置けないときは、このディレクトリの repos/<owner>/<repo>/WORKFLOW.md に書く。
+# toban は Dispatch のたびに、まずリポジトリのデフォルトブランチを確かめ、なければ repos/ のものを読んでプロンプトの末尾に添える。
+# どちらにもなければ、その Issue は Dispatch しない（State は動かさず、ログにエラーが残る）。
 
 # tick の間隔
 # interval: 5m
@@ -43,7 +48,7 @@
 #     prompt: |                  # 最初に worker へ渡す。使える値は .Issue（URL, Repo, Number, Title, Body）
 #       {{.Issue.URL}}（{{.Issue.Repo}}#{{.Issue.Number}} 「{{.Issue.Title}}」）に取り組む。
 #
-#       このリポジトリのルートの WORKFLOW.md に沿って進める。
+#       WORKFLOW.md（このリポジトリのルートにある。なければ、このプロンプトの末尾に添えてある）に沿って進める。
 #
 #       {{.Issue.Body}}
 #     continuation_prompt: |     # 生きているセッションへ送る続きの指示（Ready に戻されたときと、done のまま止まったときと、working のまま動かないとき）

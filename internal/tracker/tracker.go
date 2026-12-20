@@ -4,8 +4,13 @@ package tracker
 
 import (
 	"context"
+	"errors"
 	"time"
 )
+
+// ErrNotFound は、CheckFile で確かめたファイルがデフォルトブランチにないことを表す。
+// API のエラーで確かめられなかったときは返さない（ADR 0011: ないと分かったときだけ、設定のディレクトリの WORKFLOW.md に代える）。
+var ErrNotFound = errors.New("not found")
 
 // Phase は、toban が動きを決めるために Tracker の State を読み替えた内部状態（ADR 0010）。
 // 正本は Tracker の State のままで（ADR 0001）、Tracker が Poll のたびに対応づけ、どこにも保存しない。
@@ -61,7 +66,8 @@ type Tracker interface {
 	MoveToWorking(ctx context.Context, issue Issue) error
 	// Restore は Issue を Poll で取得したときの State に戻す。
 	Restore(ctx context.Context, issue Issue) error
-	// CheckFile は Issue のリポジトリのデフォルトブランチに path のファイルがあるか確かめる。なければエラーを返す。
+	// CheckFile は Issue のリポジトリのデフォルトブランチに path のファイルがあるか確かめる。
+	// ないと分かれば ErrNotFound を包んだエラーを、確かめられなければそれ以外のエラーを返す。
 	CheckFile(ctx context.Context, issue Issue, path string) error
 	// Preamble は worker に渡すプロンプトの前置き（State の移し方など）を返す。
 	Preamble(issue Issue) string
